@@ -4,7 +4,7 @@
  بذرة حسابات تجريبية لتطبيق «Call You»
 =====================================================================
  ينشئ 10 حسابات تجريبية: user1..user10، كلمة المرور «1234» للجميع،
- أسماء العرض «مستخدم 1» … «مستخدم 10»، والدور user.
+ أسماء العرض "User 1" … "User 10"، والدور user.
 
  آمن لإعادة التشغيل: الحساب الموجود يُترك كما هو دون أي تعديل
  (INSERT ... ON CONFLICT (username) DO NOTHING).
@@ -29,7 +29,7 @@ from main import SCHEMA_SQL, _hash_password  # noqa: E402
 
 DEMO_PASSWORD = "1234"
 DEMO_USERS = [
-    (f"user{i}", f"مستخدم {i}") for i in range(1, 11)
+    (f"user{i}", f"User {i}") for i in range(1, 11)
 ]
 
 

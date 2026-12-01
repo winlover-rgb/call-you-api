@@ -9,7 +9,8 @@
  ويوزّعها على بقية الأعضاء عبر الاستطلاع (polling).
 
  لا يوجد تسجيل ذاتي: حسابات المستخدمين ينشئها المسؤول فقط عبر
- نقاط /admin/users بمفتاح الإدارة (X-Admin-Key).
+ نقاط /admin/users — بمفتاح الإدارة (X-Admin-Key) أو برمز جلسة
+ مستخدم مسؤول (Authorization: Bearer).
 
 ---------------------------------------------------------------------
  التشغيل المحلي
@@ -211,22 +212,34 @@ def ensure_schema() -> None:
 # ------------------------------------------------------------------
 # المصادقة — Authorization: Bearer <token>
 # ------------------------------------------------------------------
-def require_user(authorization: Optional[str] = Header(default=None)) -> dict:
-    """التحقق من رمز الجلسة: موجود، غير منتهٍ، والمستخدم نشط."""
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(401, "تسجيل الدخول مطلوب")
-    token = authorization[len("Bearer "):].strip()
-    if not token:
-        raise HTTPException(401, "تسجيل الدخول مطلوب")
+def _lookup_session_user(token: str) -> Optional[dict]:
+    """البحث عن مستخدم الجلسة (صف خام) من رمز Bearer — None لو غير موجود
+    أو منتهٍ. لا يتحقق من is_active/role؛ هذا قرار المُستدعي."""
     ensure_schema()
     with db() as c, c.cursor() as cur:
         cur.execute(
             "SELECT u.* FROM cu_sessions s JOIN cu_users u ON u.id=s.user_id "
             "WHERE s.token_hash=%s AND s.expires_at > now()",
             (_token_hash(token),))
-        user = cur.fetchone()
+        return cur.fetchone()
+
+
+def _user_from_bearer(authorization: Optional[str]) -> dict:
+    """استخراج مستخدم الجلسة من ترويسة Authorization أو رفع 401."""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "تسجيل الدخول مطلوب")
+    token = authorization[len("Bearer "):].strip()
+    if not token:
+        raise HTTPException(401, "تسجيل الدخول مطلوب")
+    user = _lookup_session_user(token)
     if not user:
         raise HTTPException(401, "جلسة غير صالحة أو منتهية — سجّل الدخول مجدداً")
+    return user
+
+
+def require_user(authorization: Optional[str] = Header(default=None)) -> dict:
+    """التحقق من رمز الجلسة: موجود، غير منتهٍ، والمستخدم نشط."""
+    user = _user_from_bearer(authorization)
     if not user["is_active"]:
         raise HTTPException(403, "هذا الحساب معطّل — تواصل مع الإدارة")
     return clean(user)
@@ -239,6 +252,37 @@ def require_admin(x_admin_key: Optional[str] = Header(default=None)):
     if x_admin_key != ADMIN_KEY:
         raise HTTPException(401, "مفتاح إدارة غير صحيح")
     return True
+
+
+def require_admin_any(
+        x_admin_key: Optional[str] = Header(default=None),
+        authorization: Optional[str] = Header(default=None)) -> dict:
+    """مصادقة الإدارة المزدوجة — تقبل أيّاً من:
+
+    1) ترويسة X-Admin-Key مساوية لمتغير البيئة ADMIN_KEY، أو
+    2) ترويسة Authorization: Bearer <token> لجلسة مستخدم نشط دوره admin
+       (نفس منطق بحث الجلسة في require_user).
+
+    الدلالات:
+    - مفتاح صحيح ← OK ويُرجع {"via": "key"}.
+    - ترويسة المفتاح موجودة لكن خاطئة ← 401 (حتى لو وُجد رمز أيضاً).
+      لو ADMIN_KEY غير مضبوط فمسار المفتاح غير متاح أصلاً.
+    - بدون مفتاح: رمز مفقود/غير صالح/منتهٍ ← 401؛ مستخدم غير نشط ← 403؛
+      رمز صالح لكن الدور ليس admin ← 403.
+    - نجاح الرمز يُرجع {"via": "token", "user": <قاموس المستخدم المنظّف>}
+      حتى تطبّق النقاط حمايات إضافية (مثل قواعد التعطيل بالأسفل).
+    """
+    if x_admin_key is not None:
+        if ADMIN_KEY and hmac.compare_digest(x_admin_key, ADMIN_KEY):
+            return {"via": "key"}
+        raise HTTPException(401, "مفتاح إدارة غير صحيح")
+    # لا مفتاح: جرّب مسار رمز الجلسة
+    user = _user_from_bearer(authorization)
+    if not user["is_active"]:
+        raise HTTPException(403, "هذا الحساب معطّل — تواصل مع الإدارة")
+    if user["role"] != "admin":
+        raise HTTPException(403, "صلاحية مسؤول مطلوبة")
+    return {"via": "token", "user": clean(user)}
 
 
 # ------------------------------------------------------------------
@@ -254,6 +298,15 @@ class AdminUserIn(BaseModel):
     password: str
     display_name: Optional[str] = None
     role: str = "user"
+
+
+class ResetPasswordIn(BaseModel):
+    new_password: str
+
+
+class UpdateUserIn(BaseModel):
+    display_name: Optional[str] = None
+    role: Optional[str] = None
 
 
 # ==================================================================
@@ -363,10 +416,18 @@ def channel_members(user: dict = Depends(require_user)):
 
 
 # ==================================================================
-# الإدارة — إنشاء الحسابات وتعطيلها (X-Admin-Key فقط)
+# الإدارة — إنشاء الحسابات وتعديلها وتعطيلها
+# المصادقة: require_admin_any — مفتاح X-Admin-Key أو رمز جلسة مسؤول.
+#
+# قواعد حماية التعطيل (في نقطة disable فقط):
+# - عبر رمز جلسة مسؤول (via=token): لا يجوز للمسؤول تعطيل حسابه هو
+#   (403)، ولا تعطيل مسؤول آخر (403) — تعطيل مسؤول آخر يتطلب المفتاح.
+# - عبر مفتاح ADMIN_KEY (via=key): الحالتان مسموحتان.
+# - التفعيل (enable) بلا حمايات إضافية.
 # ==================================================================
-@app.post("/admin/users", dependencies=[Depends(require_admin)])
-def admin_create_user(b: AdminUserIn):
+@app.post("/admin/users")
+def admin_create_user(b: AdminUserIn,
+                      admin_ctx: dict = Depends(require_admin_any)):
     ensure_schema()
     username = (b.username or "").strip()
     if not username:
@@ -388,8 +449,8 @@ def admin_create_user(b: AdminUserIn):
         return clean(cur.fetchone())
 
 
-@app.get("/admin/users", dependencies=[Depends(require_admin)])
-def admin_list_users():
+@app.get("/admin/users")
+def admin_list_users(admin_ctx: dict = Depends(require_admin_any)):
     ensure_schema()
     with db() as c, c.cursor() as cur:
         cur.execute(
@@ -398,7 +459,17 @@ def admin_list_users():
         return [clean(r) for r in cur.fetchall()]
 
 
+def _require_valid_user_id(user_id: str) -> None:
+    """معرّف غير صالح الصيغة (ليس UUID) يُعامل كمستخدم غير موجود (404)
+    بدل خطأ قاعدة بيانات 500."""
+    try:
+        UUID(str(user_id))
+    except Exception:
+        raise HTTPException(404, "مستخدم غير موجود")
+
+
 def _set_user_active(user_id: str, active: bool) -> dict:
+    _require_valid_user_id(user_id)
     with db() as c, c.cursor() as cur:
         cur.execute(
             "UPDATE cu_users SET is_active=%s WHERE id=%s RETURNING id,"
@@ -414,15 +485,99 @@ def _set_user_active(user_id: str, active: bool) -> dict:
         return clean(r)
 
 
-@app.post("/admin/users/{user_id}/disable",
-          dependencies=[Depends(require_admin)])
-def admin_disable_user(user_id: str):
+@app.post("/admin/users/{user_id}/disable")
+def admin_disable_user(user_id: str,
+                       admin_ctx: dict = Depends(require_admin_any)):
+    """تعطيل مستخدم (يلغي جلساته فوراً).
+
+    حمايات إضافية عند المصادقة برمز جلسة مسؤول (via=token) فقط:
+    (أ) لا يمكن للمسؤول تعطيل حسابه هو ← 403.
+    (ب) لا يمكن للمسؤول تعطيل مسؤول آخر ← 403 (يتطلب ADMIN_KEY).
+    عبر مفتاح ADMIN_KEY (via=key) الحالتان مسموحتان.
+    """
     ensure_schema()
+    _require_valid_user_id(user_id)
+    if admin_ctx.get("via") == "token":
+        caller = admin_ctx.get("user") or {}
+        if str(user_id) == str(caller.get("id")):
+            raise HTTPException(
+                403, "لا يمكنك تعطيل حسابك أنت عبر رمز الجلسة — "
+                     "استخدم مفتاح الإدارة")
+        # نحتاج دور الهدف: غير الموجود ← 404، ومسؤول آخر ← 403
+        with db() as c, c.cursor() as cur:
+            cur.execute("SELECT role FROM cu_users WHERE id=%s",
+                        (user_id,))
+            target = cur.fetchone()
+        if not target:
+            raise HTTPException(404, "مستخدم غير موجود")
+        if target["role"] == "admin":
+            raise HTTPException(
+                403, "لا يمكن تعطيل مسؤول آخر عبر رمز الجلسة — "
+                     "استخدم مفتاح الإدارة")
     return _set_user_active(user_id, False)
 
 
-@app.post("/admin/users/{user_id}/enable",
-          dependencies=[Depends(require_admin)])
-def admin_enable_user(user_id: str):
+@app.post("/admin/users/{user_id}/enable")
+def admin_enable_user(user_id: str,
+                      admin_ctx: dict = Depends(require_admin_any)):
     ensure_schema()
     return _set_user_active(user_id, True)
+
+
+@app.post("/admin/users/{user_id}/reset-password")
+def admin_reset_password(user_id: str, b: ResetPasswordIn,
+                         admin_ctx: dict = Depends(require_admin_any)):
+    """إعادة تعيين كلمة مرور مستخدم — تلغي كل جلساته فوراً.
+    متاحة بالمفتاح أو برمز مسؤول. 404 لو المستخدم غير موجود،
+    و422 لو كلمة المرور الجديدة أقل من 4 أحرف."""
+    ensure_schema()
+    _require_valid_user_id(user_id)
+    if len(b.new_password or "") < 4:
+        raise HTTPException(422, "كلمة المرور 4 أحرف على الأقل")
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "UPDATE cu_users SET password_hash=%s WHERE id=%s RETURNING"
+            " id, username, display_name, role, is_active, created_at",
+            (_hash_password(b.new_password), user_id))
+        r = cur.fetchone()
+        if not r:
+            raise HTTPException(404, "مستخدم غير موجود")
+        # إعادة التعيين تلغي كل جلسات المستخدم الحالية
+        cur.execute("DELETE FROM cu_sessions WHERE user_id=%s",
+                    (user_id,))
+        return clean(r)
+
+
+@app.post("/admin/users/{user_id}/update")
+def admin_update_user(user_id: str, b: UpdateUserIn,
+                      admin_ctx: dict = Depends(require_admin_any)):
+    """تعديل اسم العرض و/أو الدور — حقل واحد على الأقل مطلوب (وإلا 422).
+    الدور يجب أن يكون admin أو user، واسم العرض غير فارغ بعد التشذيب.
+    404 لو المستخدم غير موجود. تُرجع المستخدم بعد التعديل."""
+    ensure_schema()
+    _require_valid_user_id(user_id)
+    if b.display_name is None and b.role is None:
+        raise HTTPException(
+            422, "حقل واحد على الأقل مطلوب: display_name أو role")
+    sets, params = [], []
+    if b.display_name is not None:
+        display_name = b.display_name.strip()
+        if not display_name:
+            raise HTTPException(422, "اسم العرض لا يمكن أن يكون فارغاً")
+        sets.append("display_name=%s")
+        params.append(display_name)
+    if b.role is not None:
+        if b.role not in ("admin", "user"):
+            raise HTTPException(422, "دور غير صالح: admin أو user")
+        sets.append("role=%s")
+        params.append(b.role)
+    params.append(user_id)
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            f"UPDATE cu_users SET {', '.join(sets)} WHERE id=%s RETURNING"
+            " id, username, display_name, role, is_active, created_at",
+            tuple(params))
+        r = cur.fetchone()
+        if not r:
+            raise HTTPException(404, "مستخدم غير موجود")
+        return clean(r)
